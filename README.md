@@ -73,8 +73,9 @@ Open WacomDriver to change how the tablet behaves.
   which is which. Click a row's shortcut and type the keys you want. Pressing and releasing
   a modifier key on its own (Shift, say) makes the button hold that modifier while it is down.
 - **Pen:** *Tip feel* sets how hard you have to press: soft needs less force for the same
-  line, firm needs more. Each side switch can be a right click, a middle click, scroll or
-  nothing. With *Scroll*, hold the switch and drag the pen: the content follows it.
+  line, firm needs more. Each side switch can be a right click, a middle click, scroll,
+  eraser or nothing. With *Scroll*, hold the switch and drag the pen: the content follows it.
+  With *Eraser*, the pen erases while you hold it, since the Intuos pen has no eraser end.
 - **Mapping:** which display the tablet covers, or all of them, and *Left-handed* for using
   the tablet rotated 180°.
 
@@ -104,7 +105,9 @@ have no control yet, `keepAspect` and `tipThreshold`. Defaults:
 - `pressureGamma`: below 1 makes the pen softer, above 1 firmer. The slider runs from 0.4
   to 2.5.
 - `tipThreshold`: how hard the tip must press, from 0 to 1, before it counts as a click.
-- `penButtons`: lower and upper side switch; `"right"`, `"middle"`, `"scroll"` or `"none"`.
+- `penButtons`: lower and upper side switch; `"right"`, `"middle"`, `"scroll"`, `"eraser"` or
+  `"none"`. The Intuos pen has no eraser end, so `"eraser"` makes the pen act as one while the
+  switch is held: apps that switch tools on the eraser (Krita, Photoshop and the like) do so.
 - `expressKeys`: the tablet's four buttons. Each is a key combination (`"cmd+shift+z"`,
   `"space"`) or bare modifiers (`"shift"`) that are held while the button is down. Characters
   mean what they type on your keyboard layout, so `"cmd+z"` presses whichever key types z, and
@@ -129,7 +132,10 @@ scripts/install.sh
 This builds `WacomDriver.app`, copies it to `~/Applications` and starts it;
 `scripts/uninstall.sh` reverses that. Until the tablet is replugged it stays in pen mode, so
 it does nothing while no driver is running. Without a Developer ID certificate the app is signed
-ad hoc, and macOS asks for Accessibility again after every rebuild.
+ad hoc, and macOS asks for Accessibility again after every rebuild. To avoid that, create a
+self-signed code signing certificate named `WacomDriver Local Signing` in your login keychain
+(Keychain Access → Certificate Assistant → Create a Certificate, type Code Signing);
+`scripts/build-app.sh` signs with it when it is there, and the grant then survives rebuilds.
 
 `sudo scripts/remove-official-driver.sh` removes Wacom's driver if its own uninstaller is
 missing or broken.

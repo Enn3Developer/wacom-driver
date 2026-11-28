@@ -10,6 +10,9 @@ final class Pointer {
         case button(Int)
         /// Dragging with the switch held scrolls, which a pen-only tablet has no other way to do.
         case scroll
+        /// The pen is the eraser while the switch is held. The Intuos pen has no eraser end, and
+        /// apps pick the eraser from the tool in proximity, so this swaps the tool they see.
+        case eraser
     }
 
     private var config: Config
@@ -23,6 +26,9 @@ final class Pointer {
     /// Set on entering proximity, so the first sample does not report the whole jump from where
     /// the pen last was as movement.
     private var justEntered = false
+    /// The tool the tablet reports.
+    private var penTool = (eraser: false, id: 0x802, serial: 0)
+    /// The tool apps are told about: the pen's, or its eraser while a switch set to Eraser is held.
     private var tool = (eraser: false, id: 0x802, serial: 0)
     private var bounds = CGRect.zero
     private var position = CGPoint.zero
@@ -69,6 +75,7 @@ final class Pointer {
             case "right": .button(1)
             case "middle": .button(2)
             case "scroll": .scroll
+            case "eraser": .eraser
             default: nil
             }
         }
@@ -96,7 +103,8 @@ final class Pointer {
             // Switching ends of the pen without a leave in between must not leave apps thinking the
             // old tool is still over the tablet.
             if inProximity { handle(.leave) }
-            tool = (eraser, id, serial)
+            penTool = (eraser, id, serial)
+            tool = penTool
             proximity(true)
         case .leave:
             guard inProximity else { return }
@@ -115,6 +123,18 @@ final class Pointer {
             let pressure = min(max(pow(rawPressure, gamma), 0), 1)
 
             let switches = zip([lower, upper], sideActions).filter(\.0).compactMap(\.1)
+            let erasing = penTool.eraser || switches.contains(.eraser)
+            if erasing != tool.eraser {
+                // Apps only change tool on proximity, so leave as one and come back as the other.
+                // A stroke in progress ends first rather than turning into an erase halfway.
+                for i in down.indices where down[i] {
+                    release(i)
+                }
+                proximity(false)
+                // Every Wacom eraser ID has this bit set; see Tablet.penReport.
+                tool = (erasing, erasing ? penTool.id | 0x008 : penTool.id, penTool.serial)
+                proximity(true)
+            }
             let scrolling = switches.contains(.scroll)
             var want = [!scrolling && rawPressure > threshold * (down[0] ? 0.5 : 1), false, false]
             for case .button(let button) in switches {
@@ -196,19 +216,31 @@ final class Pointer {
     }
 
     private func screenPoint(_ x: Double, _ y: Double) -> CGPoint {
-        var (u, v) = config.leftHanded ? (1 - x, 1 - y) : (x, y)
-        if config.keepAspect, bounds.height > 0 {
-            // Centre the largest area of the tablet that has the display's shape.
-            let ratio = (bounds.width / bounds.height) / tabletAspect
-            if ratio > 1 {
-                v = (v - 0.5) * ratio + 0.5
-            } else {
-                u = (u - 0.5) / ratio + 0.5
-            }
-        }
+        Pointer.map(config.tabletPoint(x, y), config, bounds)
+    }
+
+    /// Where a point on the tablet (in `Config.tabletPoint` coordinates) puts the cursor.
+    static func map(_ point: CGPoint, _ config: Config, _ bounds: CGRect) -> CGPoint {
+        let used = usedArea(config, bounds)
+        let u = (point.x - used.minX) / used.width, v = (point.y - used.minY) / used.height
         // Stay just inside the display so the cursor cannot slip onto a neighbouring one.
         return CGPoint(x: bounds.minX + min(max(u, 0), 1) * (bounds.width - 1),
                        y: bounds.minY + min(max(v, 0), 1) * (bounds.height - 1))
+    }
+
+    /// The part of the tablet that maps to the display, in `Config.tabletPoint` coordinates: the
+    /// chosen area, narrowed to the display's shape when Keep proportions is on.
+    static func usedArea(_ config: Config, _ bounds: CGRect) -> CGRect {
+        var used = Config.rect(config.area) ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard config.keepAspect, bounds.height > 0, used.height > 0 else { return used }
+        // Centre the largest part of the area that has the display's shape.
+        let ratio = (bounds.width / bounds.height) / (tabletAspect * used.width / used.height)
+        if ratio > 1 {
+            used = used.insetBy(dx: 0, dy: used.height * (1 - 1 / ratio) / 2)
+        } else {
+            used = used.insetBy(dx: used.width * (1 - ratio) / 2, dy: 0)
+        }
+        return used
     }
 
     /// The active displays; the main one comes first.
@@ -226,6 +258,11 @@ final class Pointer {
     }
 
     private func targetBounds() -> CGRect {
+        Pointer.bounds(for: config)
+    }
+
+    /// The part of the desktop the tablet maps to, in global display coordinates.
+    static func bounds(for config: Config) -> CGRect {
         let displays = Pointer.displays
         switch config.displayUUID {
         case Config.allDisplays?:

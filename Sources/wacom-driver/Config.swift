@@ -16,11 +16,17 @@ struct Config: Codable {
     var leftHanded = false
     /// Use only the part of the tablet that matches the display's aspect ratio.
     var keepAspect = true
+    /// Where the pen actually reaches the edges, as the corner wizard measured it:
+    /// [left, top, right, bottom] in the tablet's own 0–1 coordinates, before Left-handed.
+    var calibration: [Double]?
+    /// The part of the calibrated tablet that maps to the screen: [left, top, right, bottom] in
+    /// 0–1, as the person sees the tablet (after Left-handed). Unset means all of it.
+    var area: [Double]?
     /// Pressure curve exponent: below 1 is softer, above 1 is firmer.
     var pressureGamma = 1.0
     /// Pressure (0–1) at which the tip counts as pressed.
     var tipThreshold = 0.02
-    /// Lower and upper pen side switch: "right", "middle", "scroll" or "none".
+    /// Lower and upper pen side switch: "right", "middle", "scroll", "eraser" or "none".
     var penButtons = ["right", "middle"]
     /// The four ExpressKeys, in the order the tablet reports them (see --dump).
     var expressKeys = ["cmd+z", "cmd+shift+z", "[", "]"]
@@ -30,6 +36,10 @@ struct Config: Codable {
     /// Darwin notification that tells the running driver to read the file again.
     static let changedNotification = "com.cadenburleson.wacom-driver.config-changed"
     static let allDisplays = "all"
+    /// Darwin notifications that stop the driver from moving the cursor while the corner wizard
+    /// has the person tap the tablet's corners, which would otherwise click the screen's.
+    static let pauseNotification = "com.cadenburleson.wacom-driver.pause"
+    static let resumeNotification = "com.cadenburleson.wacom-driver.resume"
 
     init() {}
 
@@ -48,6 +58,8 @@ struct Config: Codable {
         display = value(.display, display)
         leftHanded = value(.leftHanded, leftHanded)
         keepAspect = value(.keepAspect, keepAspect)
+        calibration = value(.calibration, calibration)
+        area = value(.area, area)
         pressureGamma = value(.pressureGamma, pressureGamma)
         tipThreshold = value(.tipThreshold, tipThreshold)
         penButtons = value(.penButtons, penButtons)
@@ -55,7 +67,33 @@ struct Config: Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case displayUUID, display, leftHanded, keepAspect, pressureGamma, tipThreshold, penButtons, expressKeys
+        case displayUUID, display, leftHanded, keepAspect, calibration, area, pressureGamma, tipThreshold, penButtons,
+             expressKeys
+    }
+
+    /// A [left, top, right, bottom] rectangle from the file, or nil when it is missing, has the
+    /// wrong number of values or is too small to draw with.
+    static func rect(_ values: [Double]?) -> CGRect? {
+        guard let values, values.count == 4, values.allSatisfy(\.isFinite) else { return nil }
+        let rect = CGRect(x: values[0], y: values[1], width: values[2] - values[0], height: values[3] - values[1])
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        return rect.width >= 0.05 && rect.height >= 0.05 ? rect : nil
+    }
+
+    static func values(_ rect: CGRect) -> [Double] {
+        [rect.minX, rect.minY, rect.maxX, rect.maxY].map { (Double($0) * 10000).rounded() / 10000 }
+    }
+
+    /// Where a raw pen position lands in the person's view of the tablet: calibrated, then
+    /// rotated for Left-handed. The settings window draws the pen and area in these coordinates.
+    func tabletPoint(_ x: Double, _ y: Double) -> CGPoint {
+        var (u, v) = (x, y)
+        if let edges = Config.rect(calibration) {
+            u = (u - edges.minX) / edges.width
+            v = (v - edges.minY) / edges.height
+        }
+        if leftHanded { (u, v) = (1 - u, 1 - v) }
+        return CGPoint(x: min(max(u, 0), 1), y: min(max(v, 0), 1))
     }
 
     /// The settings, or an error when the file exists but is not a JSON object.

@@ -63,6 +63,34 @@ enum LoginItem {
         throw Failure(errorDescription: "launchd would not start the driver.")
     }
 
+    /// Whether launchd has the driver loaded, and its process ID while it runs.
+    static var status: (loaded: Bool, pid: Int?) {
+        let pipe = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "\(domain)/\(label)"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return (false, nil) }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return (false, nil) }
+        let pid = output.split(separator: "\n").lazy
+            .compactMap { line -> Int? in
+                let parts = line.split(separator: "=").map { $0.trimmingCharacters(in: .whitespaces) }
+                return parts.count == 2 && parts[0] == "pid" ? Int(parts[1]) : nil
+            }.first
+        return (true, pid)
+    }
+
+    /// Restarts the driver in place, which also has it read the settings and find the tablet again.
+    @discardableResult
+    static func restart() -> Bool {
+        launchctl("kickstart", "-k", "\(domain)/\(label)") == 0
+    }
+
+    static var log: URL { logURL }
+
     /// Stops the driver. The tablet stays in pen mode, and so does nothing, until it is replugged.
     static func uninstall() {
         launchctl("bootout", "\(domain)/\(label)")

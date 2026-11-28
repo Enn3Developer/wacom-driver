@@ -12,3 +12,5 @@ mkdir -p "$HOME/Applications"
 rm -rf "$APP"
 cp -R .build/WacomDriver.app "$APP"
 "$APP/Contents/MacOS/wacom-driver" --install
+# A settings window from before the update would otherwise keep running the old code.
+pkill -f "/WacomDriver.app/Contents/MacOS/wacom-driver$" || true

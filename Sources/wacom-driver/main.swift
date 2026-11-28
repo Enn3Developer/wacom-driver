@@ -11,6 +11,7 @@ usage: wacom-driver <command>
   --dump        print the tablet's raw reports and what they decode to
   --install     start the driver now and at every login
   --uninstall   stop the driver and remove it from login
+  --settings    show the settings window without installing anything
 
 Opening WacomDriver.app installs the driver and shows its settings.
 The settings are stored in \(Config.url.path).
@@ -38,6 +39,8 @@ case "--trusted":
     exit(AXIsProcessTrusted() ? 0 : 1)
 case nil where Bundle.main.bundleURL.pathExtension == "app":
     SettingsApp.run()
+case "--settings":
+    SettingsApp.run(installing: false)
 default:
     print(usage)
     exit(arguments.first == "--help" ? 0 : 64)
@@ -77,8 +80,28 @@ if tablet.dump {
     }
     if waiting { print("Permission granted.") }
     let pointer = Pointer(config: Config.load())
-    tablet.onPen = pointer.handle
+    // While the corner wizard runs, the pen must not click whatever sits in the screen's corners.
+    // The pause lapses on its own, so a settings window that crashes cannot leave the pen dead;
+    // the wizard renews it while it is open.
+    var pausedUntil = 0.0
+    tablet.onPen = { event in
+        if ProcessInfo.processInfo.systemUptime < pausedUntil { return }
+        pointer.handle(event)
+    }
     tablet.onKeys = pointer.handleKeys
+    var pauseToken: Int32 = 0, resumeToken: Int32 = 0
+    notify_register_dispatch(Config.pauseNotification, &pauseToken, .main) { _ in
+        if ProcessInfo.processInfo.systemUptime >= pausedUntil {
+            pointer.handle(.leave)
+            print("Paused for calibration.")
+        }
+        pausedUntil = ProcessInfo.processInfo.systemUptime + 15
+    }
+    notify_register_dispatch(Config.resumeNotification, &resumeToken, .main) { _ in
+        guard pausedUntil > 0 else { return }
+        pausedUntil = 0
+        print("Resumed.")
+    }
 
     // launchd stops the driver with SIGTERM on uninstall and logout. A tip or a held Shift that
     // never gets its release would stay down in whatever app has it.
