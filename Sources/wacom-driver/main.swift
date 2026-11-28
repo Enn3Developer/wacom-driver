@@ -50,6 +50,8 @@ func executableStamp() -> String {
 }
 
 let tablet = Tablet()
+// Kept here rather than in the block below, which would release it and stop the handler.
+let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 tablet.dump = arguments.first == "--dump"
 
 if tablet.dump {
@@ -65,22 +67,43 @@ if tablet.dump {
         if !waiting {
             print("Waiting for permission: System Settings → Privacy & Security → Accessibility.")
         }
-        sleep(2)
         let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
-        execv(path, [strdup(path), strdup("--run"), strdup("--waiting"), nil])
-        exit(1)
+        while true {
+            sleep(2)
+            execv(path, [strdup(path), strdup("--run"), strdup("--waiting"), nil])
+            // Exiting instead would have launchd start a fresh copy that prompts all over again.
+            print("Could not restart \(path): \(String(cString: strerror(errno))). Trying again.")
+        }
     }
     if waiting { print("Permission granted.") }
     let pointer = Pointer(config: Config.load())
     tablet.onPen = pointer.handle
     tablet.onKeys = pointer.handleKeys
 
+    // launchd stops the driver with SIGTERM on uninstall and logout. A tip or a held Shift that
+    // never gets its release would stay down in whatever app has it.
+    signal(SIGTERM, SIG_IGN)
+    terminate.setEventHandler {
+        pointer.releaseAll()
+        exit(0)
+    }
+    terminate.resume()
+
+    // Key bindings name characters, and which key types them depends on the layout.
+    KeyLayout.observe {
+        pointer.apply(Config.load())
+        print("Keyboard layout changed; key bindings updated.")
+    }
+
     // Sent by the settings window whenever it opens or saves a change.
     let stamp = executableStamp()
     var token: Int32 = 0
     notify_register_dispatch(Config.changedNotification, &token, .main) { _ in
         // Make way for an updated app; launchd starts the new copy straight away.
-        if executableStamp() != stamp { exit(0) }
+        if executableStamp() != stamp {
+            pointer.releaseAll()
+            exit(0)
+        }
         pointer.apply(Config.load())
         print("Settings reloaded.")
     }

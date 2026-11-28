@@ -85,15 +85,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 final class SettingsModel: ObservableObject {
-    @Published private(set) var config = Config.load()
+    @Published private(set) var config = SettingsModel.loadConfig()
     /// Bitmask of the tablet buttons held right now.
     @Published private(set) var pressed: UInt8 = 0
     /// The tablet button whose shortcut is being recorded.
     @Published private(set) var recording: Int?
     @Published private(set) var tabletName: String?
     @Published private(set) var trusted = LoginItem.isTrusted
-    /// Names of the displays the tablet can map to, in the order the driver numbers them.
-    @Published private(set) var displays = SettingsModel.displayNames()
+    /// The displays the tablet can map to, main first.
+    @Published private(set) var displays = SettingsModel.displayList()
 
     /// Slider stops either side of the middle of the tip feel slider.
     static let tipFeelSteps = 3.0
@@ -107,11 +107,20 @@ final class SettingsModel: ObservableObject {
     init() {
         tablet.onKeys = { [weak self] in self?.pressed = $0 }
         tablet.onConnection = { [weak self] in self?.tabletName = $0 }
+        tablet.switchMode = false
         tablet.start()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            self?.displays = SettingsModel.displayNames()
+            self?.displays = SettingsModel.displayList()
         }
+        // Recording stops when the window loses focus, or the first key typed on coming back would
+        // become the shortcut.
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.stopRecording()
+        }
+        // Shortcut labels show what the keys type on the current layout.
+        KeyLayout.observe { [weak self] in self?.objectWillChange.send() }
         if !trusted {
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
                 guard LoginItem.isTrusted else { return }
@@ -151,10 +160,19 @@ final class SettingsModel: ObservableObject {
     }
 
     /// The display the driver is using: the main one while the chosen display is unplugged.
-    var display: Binding<Int> {
-        let chosen = setting(\.display)
-        return Binding(get: { self.displays.indices.contains(chosen.wrappedValue) ? chosen.wrappedValue : 0 },
-                       set: { chosen.wrappedValue = $0 })
+    var display: Binding<String> {
+        Binding(get: {
+            let uuids = self.displays.map(\.uuid)
+            switch self.config.displayUUID {
+            case Config.allDisplays?: return Config.allDisplays
+            case let uuid? where uuids.contains(uuid): return uuid
+            case nil where uuids.indices.contains(self.config.display): return uuids[self.config.display]
+            default: return uuids.first ?? ""
+            }
+        }, set: {
+            self.config.displayUUID = $0
+            self.save()
+        })
     }
 
     /// The pressure curve as a slider position, from soft at `-tipFeelSteps` to firm at `tipFeelSteps`.
@@ -180,6 +198,13 @@ final class SettingsModel: ObservableObject {
             let flags = CGEventFlags(event.modifierFlags)
             var spec: String?
             if event.type == .keyDown {
+                // Plain Esc cancels; with a modifier it can still be recorded.
+                if event.keyCode == KeyBinding.namedKeys["escape"], flags.isEmpty {
+                    self?.stopRecording()
+                    return nil
+                }
+                // A modifier held through a key that was refused must not end up as "Hold ⌘".
+                modifiers = []
                 spec = KeyBinding.spec(flags: flags, key: event.keyCode)
                 if spec == nil { NSSound.beep() }
             } else if flags.isEmpty {
@@ -212,18 +237,37 @@ final class SettingsModel: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    private static func displayNames() -> [String] {
-        let names = Pointer.displays.map { display in
-            NSScreen.screens.first { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == display }?
-                .localizedName ?? "Display"
+    private static func displayList() -> [(uuid: String, name: String)] {
+        let displays = Pointer.displays.compactMap { display in
+            Pointer.uuid(of: display).map { uuid in
+                (uuid: uuid, name: NSScreen.screens.first {
+                    $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == display
+                }?.localizedName ?? (CGDisplayIsInMirrorSet(display) != 0 ? "Mirrored display" : "Display"))
+            }
         }
         // Two monitors of the same model would otherwise read the same.
-        return names.enumerated().map { index, name in
-            names.filter { $0 == name }.count > 1 ? "\(name) (\(index + 1))" : name
+        return displays.enumerated().map { index, display in
+            displays.filter { $0.name == display.name }.count > 1 ? (display.uuid, "\(display.name) (\(index + 1))") : display
         }
     }
 
-    private func stopRecording() {
+    /// The settings file as it is. A file that cannot be read is put aside rather than overwritten
+    /// by the first change made here.
+    private static func loadConfig() -> Config {
+        do {
+            return try Config.read()
+        } catch {
+            let backup = Config.url.resolvingSymlinksInPath().appendingPathExtension("bad")
+            try? FileManager.default.removeItem(at: backup)
+            let moved = (try? FileManager.default.copyItem(at: Config.url.resolvingSymlinksInPath(), to: backup)) != nil
+            SettingsApp.alert("The settings file could not be read",
+                              "\(error.localizedDescription)\n\nWacomDriver is using its defaults."
+                                  + (moved ? " The file was copied to \(backup.path) so you can fix it." : ""))
+            return Config()
+        }
+    }
+
+    func stopRecording() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         recording = nil
@@ -289,21 +333,25 @@ private struct SettingsView: View {
                         Picker(index == 0 ? "Lower button" : "Upper button", selection: model.penButton(index)) {
                             Text("Right click").tag("right")
                             Text("Middle click").tag("middle")
+                            Text("Scroll").tag("scroll")
                             Text("Nothing").tag("none")
                         }
                     }
                 }
                 Section {
                     Picker("Display", selection: model.display) {
-                        ForEach(model.displays.indices, id: \.self) { index in
-                            Text(model.displays[index]).tag(index)
+                        ForEach(model.displays, id: \.uuid) { display in
+                            Text(display.name).tag(display.uuid)
+                        }
+                        if model.displays.count > 1 {
+                            Text("All displays").tag(Config.allDisplays)
                         }
                     }
                     Toggle("Left-handed", isOn: model.setting(\.leftHanded))
                 } header: {
                     Text("Mapping")
                 } footer: {
-                    Text("Turn on Left-handed to use the tablet rotated 180°.")
+                    Text("Turn on Left-handed to use the tablet rotated 180°. A pen button set to Scroll scrolls while you hold it and drag.")
                 }
             }
             .formStyle(.grouped)

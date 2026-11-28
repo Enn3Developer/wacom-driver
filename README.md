@@ -14,7 +14,8 @@ driver kept crashing on macOS 27.
 
 It reads the tablet's raw USB reports and posts the pen as real tablet events, so apps get
 absolute positioning, pressure and eraser detection. It runs entirely in user space: no
-kernel or system extension, no network access, and nothing is written to the tablet.
+kernel or system extension and no network access. The only thing sent to the tablet is the
+switch out of mouse emulation, which it forgets when unplugged.
 
 This is an unofficial project and is not affiliated with or endorsed by Wacom. "Wacom" and
 "Intuos" are trademarks of Wacom Co., Ltd.
@@ -72,9 +73,10 @@ Open WacomDriver to change how the tablet behaves.
   which is which. Click a row's shortcut and type the keys you want. Pressing and releasing
   a modifier key on its own (Shift, say) makes the button hold that modifier while it is down.
 - **Pen:** *Tip feel* sets how hard you have to press: soft needs less force for the same
-  line, firm needs more. Each side switch can be a right click, a middle click or nothing.
-- **Mapping:** which display the tablet covers, and *Left-handed* for using the tablet
-  rotated 180°.
+  line, firm needs more. Each side switch can be a right click, a middle click, scroll or
+  nothing. With *Scroll*, hold the switch and drag the pen: the content follows it.
+- **Mapping:** which display the tablet covers, or all of them, and *Left-handed* for using
+  the tablet rotated 180°.
 
 Changes apply straight away.
 
@@ -83,7 +85,7 @@ have no control yet, `keepAspect` and `tipThreshold`. Defaults:
 
 ```json
 {
-  "display": 0,
+  "displayUUID": null,
   "leftHanded": false,
   "keepAspect": true,
   "pressureGamma": 1.0,
@@ -93,16 +95,24 @@ have no control yet, `keepAspect` and `tipThreshold`. Defaults:
 }
 ```
 
-- `display`: which screen the tablet maps to; 0 is the main display.
+- `displayUUID`: which screen the tablet maps to, by its UUID, or `"all"` for the whole
+  desktop. Unset, or naming a display that is unplugged, means the main display. Older files
+  used `display`, a position in the display list; it is still read when `displayUUID` is unset.
 - `leftHanded`: rotate the tablet 180°.
 - `keepAspect`: use only the part of the tablet that matches the screen's shape, so circles
   stay round.
 - `pressureGamma`: below 1 makes the pen softer, above 1 firmer. The slider runs from 0.4
   to 2.5.
 - `tipThreshold`: how hard the tip must press, from 0 to 1, before it counts as a click.
-- `penButtons`: lower and upper side switch; `"right"`, `"middle"` or `"none"`.
+- `penButtons`: lower and upper side switch; `"right"`, `"middle"`, `"scroll"` or `"none"`.
 - `expressKeys`: the tablet's four buttons. Each is a key combination (`"cmd+shift+z"`,
-  `"space"`) or bare modifiers (`"shift"`) that are held while the button is down.
+  `"space"`) or bare modifiers (`"shift"`) that are held while the button is down. Characters
+  mean what they type on your keyboard layout, so `"cmd+z"` presses whichever key types z, and
+  `"["` on an Italian keyboard sends ⌥è. Switching layouts updates the bindings.
+
+A value of the wrong type is ignored on its own and the rest of the file still applies. If the
+file is not valid JSON at all, the settings window copies it to `config.json.bad` before
+saving over it.
 
 After editing the file by hand, open WacomDriver to apply it.
 

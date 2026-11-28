@@ -6,12 +6,23 @@ final class Pointer {
     /// Marks the keystrokes sent for ExpressKeys, so the settings window can tell them from typing.
     static let eventMarker: Int64 = 0x5741_4344
 
+    private enum SideAction: Equatable {
+        case button(Int)
+        /// Dragging with the switch held scrolls, which a pen-only tablet has no other way to do.
+        case scroll
+    }
+
     private var config: Config
     private let source = CGEventSource(stateID: .hidSystemState)
-    private var sideSwitches: [Int?] = []
+    private var sideActions: [SideAction?] = []
     private var bindings: [KeyBinding?] = []
+    private var gamma = 1.0
+    private var threshold = 0.02
 
     private var inProximity = false
+    /// Set on entering proximity, so the first sample does not report the whole jump from where
+    /// the pen last was as movement.
+    private var justEntered = false
     private var tool = (eraser: false, id: 0x802, serial: 0)
     private var bounds = CGRect.zero
     private var position = CGPoint.zero
@@ -20,6 +31,9 @@ final class Pointer {
     private var keysDown: UInt8 = 0
     private var heldFlags: CGEventFlags = []
     private var lastClick = (time: 0.0, position: CGPoint.zero, count: 0)
+    /// Where the cursor stays while a side switch scrolls.
+    private var scrollAnchor: CGPoint?
+    private var scrollRemainder = CGPoint.zero
 
     private static let buttons: [(down: CGEventType, up: CGEventType, drag: CGEventType, button: CGMouseButton)] = [
         (.leftMouseDown, .leftMouseUp, .leftMouseDragged, .left),
@@ -27,31 +41,61 @@ final class Pointer {
         (.otherMouseDown, .otherMouseUp, .otherMouseDragged, .center),
     ]
     private static let deviceID: Int64 = 1
-    // NX_TABLET_CAPABILITY device ID, absolute X and Y, buttons and pressure.
-    private static let capabilities: Int64 = 0x0447
+    // NX_TABLET_CAPABILITY device ID, buttons and pressure. Absolute X and Y are left out
+    // because the events carry only screen positions.
+    private static let capabilities: Int64 = 0x0441
     /// How far apart, in points, two taps may land and still count as a double-click.
     private static let doubleClickDistance = 6.0
 
     init(config: Config) {
         self.config = config
         apply(config)
+        // A resolution or arrangement change while the pen hovers would otherwise map it to the
+        // old shape until it lifts.
+        CGDisplayRegisterReconfigurationCallback({ _, flags, context in
+            guard !flags.contains(.beginConfigurationFlag), let context else { return }
+            let pointer = Unmanaged<Pointer>.fromOpaque(context).takeUnretainedValue()
+            pointer.bounds = pointer.targetBounds()
+        }, Unmanaged.passUnretained(self).toOpaque())
     }
 
     /// Adopts new settings while running.
     func apply(_ config: Config) {
+        // Let go of whatever the old bindings hold, or a held Shift or Space outlives them.
+        handleKeys(0)
         self.config = config
-        sideSwitches = config.penButtons.map { ["right": 1, "middle": 2][$0.lowercased()] }
-        bindings = config.expressKeys.map(KeyBinding.init)
-        // A modifier held by an ExpressKey must not outlive the binding that held it.
-        heldFlags = []
-        keysDown = 0
+        sideActions = config.penButtons.map {
+            switch $0.lowercased() {
+            case "right": .button(1)
+            case "middle": .button(2)
+            case "scroll": .scroll
+            default: nil
+            }
+        }
+        bindings = config.expressKeys.map { spec in
+            let binding = KeyBinding(spec)
+            if binding == nil, !spec.isEmpty { print("Ignoring ExpressKey \"\(spec)\": not a key combination.") }
+            return binding
+        }
+        // A hand-edited file can hold anything; a negative exponent would send pressure above 1.
+        gamma = config.pressureGamma.isFinite ? min(max(config.pressureGamma, 0.1), 10) : 1
+        threshold = config.tipThreshold.isFinite ? min(max(config.tipThreshold, 0), 0.95) : 0.02
         // The pen may be over the tablet while its display is being changed.
         bounds = targetBounds()
+    }
+
+    /// Releases every button and key, for when the driver is about to exit.
+    func releaseAll() {
+        handle(.leave)
+        handleKeys(0)
     }
 
     func handle(_ event: PenEvent) {
         switch event {
         case .enter(let eraser, let id, let serial):
+            // Switching ends of the pen without a leave in between must not leave apps thinking the
+            // old tool is still over the tablet.
+            if inProximity { handle(.leave) }
             tool = (eraser, id, serial)
             proximity(true)
         case .leave:
@@ -59,17 +103,22 @@ final class Pointer {
             for i in down.indices where down[i] {
                 release(i)
             }
+            scrollAnchor = nil
             proximity(false)
         case .sample(let x, let y, let rawPressure, let lower, let upper):
             // The driver may start with the pen already over the tablet.
             if !inProximity { proximity(true) }
-            let previous = position
-            position = screenPoint(x, y)
-            let pressure = pow(rawPressure, config.pressureGamma)
+            let target = screenPoint(x, y)
+            let previous = justEntered ? target : position
+            justEntered = false
+            position = target
+            let pressure = min(max(pow(rawPressure, gamma), 0), 1)
 
-            var want = [rawPressure > config.tipThreshold * (down[0] ? 0.5 : 1), false, false]
-            for (held, button) in zip([lower, upper], sideSwitches) where held {
-                if let button { want[button] = true }
+            let switches = zip([lower, upper], sideActions).filter(\.0).compactMap(\.1)
+            let scrolling = switches.contains(.scroll)
+            var want = [!scrolling && rawPressure > threshold * (down[0] ? 0.5 : 1), false, false]
+            for case .button(let button) in switches {
+                want[button] = true
             }
 
             var changed = false
@@ -77,6 +126,15 @@ final class Pointer {
                 changed = true
                 if want[i] { press(i, pressure) } else { release(i) }
             }
+            if scrolling {
+                if scrollAnchor == nil {
+                    scrollAnchor = previous
+                    scrollRemainder = .zero
+                }
+                scroll(by: CGPoint(x: position.x - previous.x, y: position.y - previous.y))
+                return
+            }
+            scrollAnchor = nil
             guard !changed else { return }
             let held = down.firstIndex(of: true)
             post(held.map { Pointer.buttons[$0].drag } ?? .mouseMoved,
@@ -88,12 +146,19 @@ final class Pointer {
     }
 
     func handleKeys(_ mask: UInt8) {
+        let previous = keysDown
+        keysDown = mask
+        // Worked out from every held binding rather than added and taken away one at a time, so
+        // releasing "cmd+shift" keeps the Shift of another button that is still down.
+        heldFlags = bindings.enumerated().reduce(into: []) { flags, item in
+            guard let binding = item.element, binding.key == nil, mask & (UInt8(1) << item.offset) != 0 else { return }
+            flags.formUnion(binding.flags)
+        }
         for (i, binding) in bindings.enumerated() {
             let bit = UInt8(1) << i
-            guard let binding, mask & bit != keysDown & bit else { continue }
+            guard let binding, mask & bit != previous & bit else { continue }
             key(binding, down: mask & bit != 0)
         }
-        keysDown = mask
     }
 
     private func press(_ i: Int, _ pressure: Double) {
@@ -114,6 +179,22 @@ final class Pointer {
         post(Pointer.buttons[i].up, button: Pointer.buttons[i].button, pressure: 0, clicks: i == 0 ? lastClick.count : 1)
     }
 
+    private func scroll(by delta: CGPoint) {
+        // Pixel scrolling takes whole points; keep the fractions so slow drags still move.
+        scrollRemainder.x += delta.x
+        scrollRemainder.y += delta.y
+        let dx = Int32(scrollRemainder.x.rounded(.towardZero)), dy = Int32(scrollRemainder.y.rounded(.towardZero))
+        guard dx != 0 || dy != 0 else { return }
+        scrollRemainder.x -= Double(dx)
+        scrollRemainder.y -= Double(dy)
+        // The content follows the pen, as it does under a finger on a trackpad.
+        guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                  wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+        if let scrollAnchor { event.location = scrollAnchor }
+        event.flags.formUnion(heldFlags)
+        event.post(tap: .cghidEventTap)
+    }
+
     private func screenPoint(_ x: Double, _ y: Double) -> CGPoint {
         var (u, v) = config.leftHanded ? (1 - x, 1 - y) : (x, y)
         if config.keepAspect, bounds.height > 0 {
@@ -130,7 +211,7 @@ final class Pointer {
                        y: bounds.minY + min(max(v, 0), 1) * (bounds.height - 1))
     }
 
-    /// The displays `Config.display` counts through; the main one comes first.
+    /// The active displays; the main one comes first.
     static var displays: [CGDirectDisplayID] {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
@@ -138,9 +219,25 @@ final class Pointer {
         return Array(displays.prefix(Int(count)))
     }
 
+    /// The identity `Config.displayUUID` stores, which survives the display list being reordered.
+    static func uuid(of display: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String?
+    }
+
     private func targetBounds() -> CGRect {
         let displays = Pointer.displays
-        return CGDisplayBounds(displays.indices.contains(config.display) ? displays[config.display] : CGMainDisplayID())
+        switch config.displayUUID {
+        case Config.allDisplays?:
+            let desktop = displays.map(CGDisplayBounds).reduce(CGRect.null) { $0.union($1) }
+            if !desktop.isNull { return desktop }
+        case let uuid?:
+            if let display = displays.first(where: { Pointer.uuid(of: $0) == uuid }) { return CGDisplayBounds(display) }
+        case nil:
+            if displays.indices.contains(config.display) { return CGDisplayBounds(displays[config.display]) }
+        }
+        // The chosen display is unplugged.
+        return CGDisplayBounds(CGMainDisplayID())
     }
 
     private func post(_ type: CGEventType, button: CGMouseButton, pressure: Double, delta: CGPoint = .zero, clicks: Int) {
@@ -149,7 +246,9 @@ final class Pointer {
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
         event.setIntegerValueField(.mouseEventDeltaX, value: Int64(delta.x.rounded()))
         event.setIntegerValueField(.mouseEventDeltaY, value: Int64(delta.y.rounded()))
-        event.setDoubleValueField(.mouseEventPressure, value: pressure)
+        // The mouse pressure field holds only 8 bits. Left at zero, AppKit reads the tablet field
+        // instead, which carries all 2048 levels.
+        event.setDoubleValueField(.mouseEventPressure, value: 0)
         event.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
         event.setIntegerValueField(.tabletEventDeviceID, value: Pointer.deviceID)
         event.setDoubleValueField(.tabletEventPointPressure, value: pressure)
@@ -160,6 +259,7 @@ final class Pointer {
     /// Tells apps which tool is over the tablet, so they can tell the eraser from the tip.
     private func proximity(_ entering: Bool) {
         inProximity = entering
+        justEntered = entering
         if entering { bounds = targetBounds() }
         guard let event = CGEvent(source: source) else { return }
         event.type = .tabletProximity
@@ -183,7 +283,6 @@ final class Pointer {
             event?.flags.formUnion(binding.flags)
         } else {
             // Bare modifiers are held, and applied to the pen's own events as well.
-            if down { heldFlags.formUnion(binding.flags) } else { heldFlags.subtract(binding.flags) }
             event = CGEvent(keyboardEventSource: source, virtualKey: binding.modifierKey, keyDown: down)
             event?.type = .flagsChanged
             event?.flags = heldFlags

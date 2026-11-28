@@ -15,11 +15,27 @@ enum LoginItem {
         let errorDescription: String?
     }
 
-    /// Whether launchd is already running the driver from this copy of the app.
+    /// Whether launchd is already running the driver from this copy of the app, with the agent
+    /// this version writes. Comparing the whole agent lets an update change it.
     static var isCurrent: Bool {
-        guard let agent = NSDictionary(contentsOf: agentURL),
-              let arguments = agent["ProgramArguments"] as? [String] else { return false }
-        return arguments.first == Bundle.main.executablePath && launchctl("print", "\(domain)/\(label)") == 0
+        guard let executable = Bundle.main.executablePath,
+              let installed = NSDictionary(contentsOf: agentURL) else { return false }
+        return installed == agent(executable) as NSDictionary && launchctl("print", "\(domain)/\(label)") == 0
+    }
+
+    private static func agent(_ executable: String) -> [String: Any] {
+        [
+            "Label": label,
+            "ProgramArguments": [executable, "--run"],
+            // Shows the background item as WacomDriver under Login Items, not as a bare executable.
+            "AssociatedBundleIdentifiers": [label],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua",
+            "StandardOutPath": logURL.path,
+            "StandardErrorPath": logURL.path,
+        ]
     }
 
     /// Whether the app has Accessibility. Asked of a fresh process, because a running one
@@ -34,19 +50,9 @@ enum LoginItem {
         guard let executable = Bundle.main.executablePath else {
             throw Failure(errorDescription: "Could not find the driver's own executable.")
         }
-        let agent: [String: Any] = [
-            "Label": label,
-            "ProgramArguments": [executable, "--run"],
-            "RunAtLoad": true,
-            "KeepAlive": true,
-            "ProcessType": "Interactive",
-            "LimitLoadToSessionType": "Aqua",
-            "StandardOutPath": logURL.path,
-            "StandardErrorPath": logURL.path,
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: agent, format: .xml, options: 0)
+        let data = try PropertyListSerialization.data(fromPropertyList: agent(executable), format: .xml, options: 0)
         try FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: agentURL)
+        try data.write(to: agentURL, options: .atomic)
 
         launchctl("bootout", "\(domain)/\(label)")
         // launchd refuses to load the agent until the old instance has finished shutting down.

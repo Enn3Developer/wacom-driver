@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 import IOKit.hid
+import IOKit.pwr_mgt
 
 let wacomVendorID = 0x056A
 
@@ -38,13 +39,26 @@ final class Tablet {
     /// The model's name when a tablet connects, nil when it is unplugged.
     var onConnection: (String?) -> Void = { _ in }
     var dump = false
+    /// Whether to take the tablet out of mouse emulation. The settings window only listens:
+    /// switching from there would kill the pen while the driver is still waiting for
+    /// Accessibility, which is exactly when the person needs it to click through System Settings.
+    var switchMode = true
 
     static let expressKeyCount = 4
 
+    private enum Interface { case pen, pad }
+    private struct Device {
+        let model: Model
+        let interface: Interface
+    }
+
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-    private var model: Model?
-    /// The pen interface, kept to notice when the tablet is unplugged.
-    private var pen: IOHIDDevice?
+    // Keyed per interface, so two tablets of different sizes are each scaled by their own model.
+    private var devices: [IOHIDDevice: Device] = [:]
+    /// The last position reported with the tip down, to lift it if the pen leaves too fast to send
+    /// a sample at zero pressure.
+    private var lastSample: (x: Double, y: Double, lower: Bool, upper: Bool)?
+    private var rootPort: io_connect_t = 0
 
     // Interface 0 carries the pen, interface 1 the ExpressKeys (and touch on CTH models).
     private static let penUsagePage = 0xFF0D
@@ -53,6 +67,7 @@ final class Tablet {
     // Reading the report back does not return the mode, so there is nothing to restore on
     // exit; the tablet goes back to mouse emulation when it is replugged.
     private static let penMode: [UInt8] = [2, 2]
+    private static let modeSwitchAttempts = 5
 
     func start() {
         let matching = [Tablet.penUsagePage, Tablet.padUsagePage].map {
@@ -67,15 +82,54 @@ final class Tablet {
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
             Unmanaged<Tablet>.fromOpaque(context!).takeUnretainedValue().removed(device)
         }, context)
-        IOHIDManagerRegisterInputReportCallback(manager, { context, _, _, _, _, report, length in
+        IOHIDManagerRegisterInputReportCallback(manager, { context, _, sender, _, _, report, length in
+            guard let sender else { return }
+            let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
             Unmanaged<Tablet>.fromOpaque(context!).takeUnretainedValue()
-                .received(UnsafeBufferPointer(start: report, count: length))
+                .received(device, UnsafeBufferPointer(start: report, count: length))
         }, context)
 
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         if result != kIOReturnSuccess {
-            print("Could not open the tablet (\(hex(result))). Is another tablet driver holding it?")
+            print("Could not open every Wacom interface (\(hex(result))). Is another tablet driver holding it?")
+        }
+        if switchMode { watchSleep() }
+    }
+
+    /// The tablet can drop back to mouse emulation across sleep without macOS reporting it as
+    /// unplugged; Linux switches the mode again on every resume for the same reason.
+    private func watchSleep() {
+        var port: IONotificationPortRef?
+        var notifier: io_object_t = 0
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        rootPort = IORegisterForSystemPower(context, &port, { context, _, message, argument in
+            let tablet = Unmanaged<Tablet>.fromOpaque(context!).takeUnretainedValue()
+            switch message {
+            case Tablet.canSystemSleep, Tablet.systemWillSleep:
+                IOAllowPowerChange(tablet.rootPort, Int(bitPattern: argument))
+            case Tablet.systemHasPoweredOn:
+                // Give USB a moment to come back; a tablet that re-enumerates goes through attached().
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tablet.resumed() }
+            default:
+                break
+            }
+        }, &notifier)
+        guard rootPort != 0, let port else {
+            print("Could not watch for sleep; replug the tablet if the pen stops working after waking.")
+            return
+        }
+        IONotificationPortSetDispatchQueue(port, .main)
+    }
+
+    // iokit_common_msg() values, which Swift does not import.
+    private static let canSystemSleep: natural_t = 0xE000_0270
+    private static let systemWillSleep: natural_t = 0xE000_0280
+    private static let systemHasPoweredOn: natural_t = 0xE000_0300
+
+    private func resumed() {
+        for (device, entry) in devices where entry.interface == .pen {
+            switchToPenMode(device, entry.model, attempt: 1)
         }
     }
 
@@ -85,38 +139,59 @@ final class Tablet {
             print("Unsupported Wacom device \(hex(productID)), ignoring it.")
             return
         }
-        self.model = model
-        let usagePage = IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? Int
-        guard usagePage == Tablet.penUsagePage else { return }
+        let interface: Interface
+        switch IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? Int {
+        case Tablet.penUsagePage: interface = .pen
+        case Tablet.padUsagePage: interface = .pad
+        default: return
+        }
+        devices[device] = Device(model: model, interface: interface)
+        guard interface == .pen else { return }
 
-        pen = device
+        if switchMode {
+            switchToPenMode(device, model, attempt: 1)
+        } else {
+            onConnection(model.name)
+        }
+    }
+
+    /// Linux retries the mode switch too: right after enumeration the tablet does not always
+    /// take it.
+    private func switchToPenMode(_ device: IOHIDDevice, _ model: Model, attempt: Int) {
+        guard devices[device] != nil else { return }
         let mode = Tablet.penMode
         let result = IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, CFIndex(mode[0]), mode, mode.count)
         if result == kIOReturnSuccess {
             print("\(model.name) connected.")
             onConnection(model.name)
+        } else if attempt < Tablet.modeSwitchAttempts {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2 * Double(attempt)) { [weak self] in
+                self?.switchToPenMode(device, model, attempt: attempt + 1)
+            }
         } else {
-            print("Could not switch the tablet to pen mode (\(hex(result))).")
+            print("Could not switch the tablet to pen mode (\(hex(result))). Replug it to try again.")
         }
     }
 
     private func removed(_ device: IOHIDDevice) {
-        guard device == pen else { return }
-        pen = nil
+        guard let removed = devices.removeValue(forKey: device) else { return }
+        guard removed.interface == .pen else { return }
+        lastSample = nil
         onPen(.leave)
         onKeys(0)
-        onConnection(nil)
+        let remaining = devices.values.first { $0.interface == .pen }
+        onConnection(remaining?.model.name)
         print("Tablet disconnected.")
     }
 
-    private func received(_ report: UnsafeBufferPointer<UInt8>) {
+    private func received(_ device: IOHIDDevice, _ report: UnsafeBufferPointer<UInt8>) {
+        guard let entry = devices[device], let id = report.first else { return }
         if dump {
             print(report.map { String(format: "%02x", $0) }.joined(separator: " "))
         }
-        guard let model, let id = report.first else { return }
-        switch (id, report.count) {
-        case (0x10, 10...): penReport(report, model)
-        case (0x02, 64...): padReport(report)
+        switch (entry.interface, id, report.count) {
+        case (.pen, 0x10, 10...): penReport(report, entry.model)
+        case (.pad, 0x02, 64...): padReport(report)
         default: break
         }
     }
@@ -130,19 +205,25 @@ final class Tablet {
             // Every Wacom eraser ID has this bit set and no pen tip does.
             onPen(.enter(eraser: toolID & 0x008 != 0, toolID: toolID, serial: serial))
         } else if status & 0xFE == 0x80 {
+            lastSample = nil
             onPen(.leave)
         } else if status & 0xFE == 0x20 {
-            // In range but too far away to report a position.
+            // In range but too far away to report a position. Linux lifts the tip here ("in range
+            // while exiting"): a fast flick can skip the sample at zero pressure, and the button
+            // would otherwise stay down until the pen comes back somewhere else.
+            if let last = lastSample {
+                lastSample = nil
+                onPen(.sample(x: last.x, y: last.y, pressure: 0, lower: last.lower, upper: last.upper))
+            }
         } else if (status >> 1) & 0x0F <= 3 {
             let x = (Int(d[2]) << 8 | Int(d[3])) << 1 | Int(d[9] >> 1) & 1
             let y = (Int(d[4]) << 8 | Int(d[5])) << 1 | Int(d[9]) & 1
             let pressure = Int(d[6]) << 3 | Int(d[7] & 0xC0) >> 5 | Int(status & 1)
-            onPen(.sample(
-                x: min(Double(x) / model.maxX, 1),
-                y: min(Double(y) / model.maxY, 1),
-                pressure: min(Double(pressure) / model.maxPressure, 1),
-                lower: status & 0x02 != 0,
-                upper: status & 0x04 != 0))
+            let sample = (x: min(Double(x) / model.maxX, 1), y: min(Double(y) / model.maxY, 1),
+                          lower: status & 0x02 != 0, upper: status & 0x04 != 0)
+            lastSample = pressure > 0 ? sample : nil
+            onPen(.sample(x: sample.x, y: sample.y, pressure: min(Double(pressure) / model.maxPressure, 1),
+                          lower: sample.lower, upper: sample.upper))
         }
     }
 
